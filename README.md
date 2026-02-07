@@ -67,7 +67,8 @@
   - 首次提交：`git add .` 然后 `git commit -m "feat: 初版GUI去重工具"`
   - 打标签：`git tag v1.0.0`
   - 查看标签：`git tag -n`
-  - 推送到远程：`git remote add origin <your-repo-url>` 然后 `git push -u origin main --tags`
+  - 推送到远程：`git push -u origin main --tags`
+  - 仓库地址：`https://github.com/EddyFXu/File-deduplication-tool.git`
 - 版本建议：
   - v1.0.0：GUI 基础 + 去重逻辑（MD5+SHA-256） + 单/跨集合 + 删除
   - v1.1.0：增强进度与错误提示、回收站删除
