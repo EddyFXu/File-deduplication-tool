@@ -184,9 +184,25 @@ class Deduplicator:
         for fi in files:
             by_size.setdefault(fi["size"], []).append(fi)
         size_groups = [g for g in by_size.values() if len(g) > 1]
-        duplicates = []
         total_candidates = sum(len(g) for g in size_groups)
+        try:
+            self.progress_cb({
+                "type": "progress",
+                "percent": 50,
+                "status": f"按大小分组完成，候选文件 {total_candidates}/{total_files}",
+                "stage": "size",
+                "stage_percent": 100,
+                "stage_done": total_files,
+                "stage_total": total_files,
+            })
+        except Exception:
+            pass
+        duplicates = []
         processed = 0
+        sha_group_total = 0
+        sha_group_done = 0
+        md5_group_total = len(size_groups)
+        md5_group_done = 0
         for group in size_groups:
             if self.cancel_event.is_set():
                 return []
@@ -198,10 +214,31 @@ class Deduplicator:
                 md5_map.setdefault(h, []).append(fi)
                 processed += 1
                 if total_candidates > 0:
-                    self.progress_cb({"type": "progress", "percent": 50 + int(processed * 25 / total_candidates), "status": f"MD5 {fi['path']}", "stage": "md5", "stage_percent": int(processed * 100 / max(1, total_candidates))})
+                    self.progress_cb({
+                        "type": "progress",
+                        "percent": 50 + int(processed * 25 / total_candidates),
+                        "status": f"MD5 {fi['path']}",
+                        "stage": "md5",
+                        "stage_percent": int(processed * 100 / max(1, total_candidates)),
+                    })
+            md5_group_done += 1
+            try:
+                self.progress_cb({
+                    "type": "progress",
+                    "percent": 50 + int(md5_group_done * 25 / max(1, md5_group_total)),
+                    "status": "MD5 分析中...",
+                    "stage": "md5",
+                    "stage_percent": int(md5_group_done * 100 / max(1, md5_group_total)),
+                    "stage_done": md5_group_done,
+                    "stage_total": md5_group_total,
+                    "speed_mbps": 0.0,
+                })
+            except Exception:
+                pass
             for md5, candidates in md5_map.items():
                 if len(candidates) < 2:
                     continue
+                sha_group_total += 1
                 sha_map = {}
                 for fi in candidates:
                     sh = self._hash_file(fi["path"], algo="sha256")
@@ -210,7 +247,14 @@ class Deduplicator:
                     sha_map.setdefault(sh, []).append(fi)
                     processed += 1
                     if total_candidates > 0:
-                        self.progress_cb({"type": "progress", "percent": 75 + int(processed * 25 / (total_candidates * 2)), "status": f"SHA256 {fi['path']}", "stage": "sha", "stage_percent": int(processed * 100 / max(1, total_candidates * 2))})
+                        self.progress_cb({
+                            "type": "progress",
+                            "percent": 75 + int(processed * 25 / (total_candidates * 2)),
+                            "status": f"SHA256 {fi['path']}",
+                            "stage": "sha",
+                            "stage_percent": int(processed * 100 / max(1, total_candidates * 2)),
+                        })
+                sha_group_done += 1
                 for sh, finals in sha_map.items():
                     if len(finals) > 1:
                         grp = {"files": finals, "md5": md5, "sha256": sh}
@@ -219,7 +263,18 @@ class Deduplicator:
                             self.progress_cb({"type": "dup_group", "group": grp})
                         except Exception:
                             pass
-        self._progress(100, "完成")
+        try:
+            self.progress_cb({
+                "type": "progress",
+                "percent": 100,
+                "status": "完成",
+                "stage": "sha",
+                "stage_percent": 100,
+                "stage_done": sha_group_done,
+                "stage_total": max(1, sha_group_total),
+            })
+        except Exception:
+            self._progress(100, "完成")
         return duplicates
 
     def scan_mixed(self, sources):
@@ -227,6 +282,7 @@ class Deduplicator:
         insA = 0
         insB = 0
         last_push = time.time()
+
         for src in sources:
             while self.pause_event.is_set():
                 if self.cancel_event.is_set():
@@ -237,6 +293,7 @@ class Deduplicator:
             is_file = src.get("is_file", False)
             if not p:
                 continue
+
             if is_file:
                 try:
                     st = os.stat(p)
@@ -245,16 +302,10 @@ class Deduplicator:
                         insA += 1
                     else:
                         insB += 1
-                    now = time.time()
-                    if (insA + insB) <= 25 or (insA + insB) % 25 == 0 or (now - last_push) >= 1.0:
-                        last_push = now
-                        pct = min(50, int((insA + insB) * 50 / max(1, self.total_estimate)))
-                        self.progress_cb({"type": "progress", "percent": pct, "status": f"统计中: {p}", "a_collected": insA, "b_collected": insB, "a_total": self.est_A, "b_total": self.est_B, "stage": "scan", "stage_percent": int((insA + insB) * 100 / max(1, self.total_estimate))})
                 except Exception:
                     pass
             else:
                 if not self._probe_access(p, timeout=10):
-                    self.progress_cb({"type": "progress", "percent": 1, "status": f"路径不可访问或响应超时，已跳过: {p}", "a_collected": insA, "b_collected": insB, "a_total": self.est_A, "b_total": self.est_B, "stage": "scan", "stage_percent": int((insA + insB) * 100 / max(1, self.total_estimate))})
                     continue
                 for root, _, names in os.walk(p):
                     if self.cancel_event.is_set():
@@ -268,56 +319,178 @@ class Deduplicator:
                                 insA += 1
                             else:
                                 insB += 1
-                            now = time.time()
-                            if (insA + insB) <= 25 or (insA + insB) % 25 == 0 or (now - last_push) >= 1.0:
-                                last_push = now
-                                pct = min(50, int((insA + insB) * 50 / max(1, self.total_estimate)))
-                                self.progress_cb({"type": "progress", "percent": pct, "status": f"统计中: {fp}", "a_collected": insA, "b_collected": insB, "a_total": self.est_A, "b_total": self.est_B, "stage": "scan", "stage_percent": int((insA + insB) * 100 / max(1, self.total_estimate))})
                         except Exception:
                             pass
+                        now = time.time()
+                        if (insA + insB) <= 25 or (insA + insB) % 25 == 0 or (now - last_push) >= 1.0:
+                            last_push = now
+                            self.progress_cb({
+                                "type": "progress",
+                                "percent": 1,
+                                "status": f"统计中: {fp}",
+                                "a_collected": insA,
+                                "b_collected": insB,
+                                "a_total": self.est_A,
+                                "b_total": self.est_B,
+                                "stage": "scan",
+                                "stage_percent": 0,
+                            })
+
         total = len(files)
         if total == 0:
-            self.progress_cb({"type": "progress", "percent": 0, "status": "无文件", "a_collected": insA, "b_collected": insB, "a_total": self.est_A, "b_total": self.est_B, "stage": "scan", "stage_percent": 0})
+            self.progress_cb({
+                "type": "progress",
+                "percent": 0,
+                "status": "无文件",
+                "a_collected": insA,
+                "b_collected": insB,
+                "a_total": self.est_A,
+                "b_total": self.est_B,
+                "stage": "scan",
+                "stage_percent": 0,
+            })
             return []
-        pct = min(50, int((insA + insB) * 50 / max(1, self.total_estimate)))
-        self.progress_cb({"type": "progress", "percent": pct, "status": "统计中", "a_collected": insA, "b_collected": insB, "a_total": self.est_A, "b_total": self.est_B, "stage": "scan", "stage_percent": int((insA + insB) * 100 / max(1, self.total_estimate))})
-        if self.cancel_event.is_set():
-            self._progress(pct, "已取消")
-            return []
+
+        self.progress_cb({
+            "type": "progress",
+            "percent": 25,
+            "status": "统计完成，开始 MD5 分析...",
+            "a_collected": insA,
+            "b_collected": insB,
+            "a_total": self.est_A,
+            "b_total": self.est_B,
+            "stage": "md5",
+            "stage_percent": 0,
+        })
+
         by_size = {}
         for fi in files:
             by_size.setdefault(fi["size"], []).append(fi)
+
         size_groups = [g for g in by_size.values() if len(g) > 1]
-        duplicates = []
         total_candidates = sum(len(g) for g in size_groups)
+        try:
+            self.progress_cb({
+                "type": "progress",
+                "percent": 25,
+                "status": f"按大小分组完成，候选文件 {total_candidates}/{total}",
+                "a_collected": insA,
+                "b_collected": insB,
+                "a_total": self.est_A,
+                "b_total": self.est_B,
+                "stage": "size",
+                "stage_percent": 100,
+                "stage_done": total,
+                "stage_total": total,
+            })
+        except Exception:
+            pass
+        duplicates = []
         processed = 0
+        md5_group_total = len(size_groups)
+        md5_group_done = 0
+        sha_group_total = 0
+        sha_group_done = 0
+
         for group in size_groups:
             if self.cancel_event.is_set():
-                self._progress(50, "已取消")
                 return duplicates
-            if self.cancel_event.is_set():
-                return []
+
             md5_map = {}
             for fi in group:
                 h = self._hash_file(fi["path"], algo="md5")
+                if h is None:
+                    continue
                 md5_map.setdefault(h, []).append(fi)
                 processed += 1
-                if total_candidates > 0:
-                    self.progress_cb({"type": "progress", "percent": 50 + int(processed * 25 / total_candidates), "status": f"MD5 {fi['path']}", "a_collected": insA, "b_collected": insB, "a_total": self.est_A, "b_total": self.est_B, "stage": "md5", "stage_percent": int(processed * 100 / max(1, total_candidates))})
+                if total_candidates > 0 and (processed % 10 == 0):
+                    self.progress_cb({
+                        "type": "progress",
+                        "percent": 25 + int(processed * 25 / total_candidates),
+                        "status": f"MD5 {fi['path']}",
+                        "a_collected": insA,
+                        "b_collected": insB,
+                        "a_total": self.est_A,
+                        "b_total": self.est_B,
+                        "stage": "md5",
+                        "stage_percent": int(processed * 100 / max(1, total_candidates)),
+                    })
+            md5_group_done += 1
+            try:
+                self.progress_cb({
+                    "type": "progress",
+                    "percent": 25 + int(md5_group_done * 25 / max(1, md5_group_total)),
+                    "status": "MD5 分析中...",
+                    "a_collected": insA,
+                    "b_collected": insB,
+                    "a_total": self.est_A,
+                    "b_total": self.est_B,
+                    "stage": "md5",
+                    "stage_percent": int(md5_group_done * 100 / max(1, md5_group_total)),
+                    "stage_done": md5_group_done,
+                    "stage_total": md5_group_total,
+                    "speed_mbps": 0.0,
+                })
+            except Exception:
+                pass
+
             for md5, candidates in md5_map.items():
                 if len(candidates) < 2:
                     continue
+                sha_group_total += 1
                 sha_map = {}
                 for fi in candidates:
                     sh = self._hash_file(fi["path"], algo="sha256")
+                    if sh is None:
+                        continue
                     sha_map.setdefault(sh, []).append(fi)
-                    processed += 1
-                    if total_candidates > 0:
-                        self.progress_cb({"type": "progress", "percent": 75 + int(processed * 25 / (total_candidates * 2)), "status": f"SHA256 {fi['path']}", "a_collected": insA, "b_collected": insB, "a_total": self.est_A, "b_total": self.est_B, "stage": "sha", "stage_percent": int(processed * 100 / max(1, total_candidates * 2))})
+                sha_group_done += 1
+                try:
+                    self.progress_cb({
+                        "type": "progress",
+                        "percent": 75 + int(sha_group_done * 25 / max(1, sha_group_total)),
+                        "status": "SHA256 分析中...",
+                        "a_collected": insA,
+                        "b_collected": insB,
+                        "a_total": self.est_A,
+                        "b_total": self.est_B,
+                        "stage": "sha",
+                        "stage_percent": int(sha_group_done * 100 / max(1, sha_group_total)),
+                        "stage_done": sha_group_done,
+                        "stage_total": sha_group_total,
+                    })
+                except Exception:
+                    pass
                 for sh, finals in sha_map.items():
                     if len(finals) > 1:
                         duplicates.append({"files": finals, "md5": md5, "sha256": sh})
-        self.progress_cb({"type": "progress", "percent": 100, "status": "完成", "a_collected": insA, "b_collected": insB, "a_total": self.est_A, "b_total": self.est_B, "stage": "sha", "stage_percent": 100})
+
+        try:
+            self.progress_cb({
+                "type": "progress",
+                "percent": 100,
+                "status": "完成",
+                "a_collected": insA,
+                "b_collected": insB,
+                "a_total": self.est_A,
+                "b_total": self.est_B,
+                "stage": "sha",
+                "stage_percent": 100,
+                "stage_done": sha_group_done,
+                "stage_total": max(1, sha_group_total),
+            })
+        except Exception:
+            self.progress_cb({
+                "type": "progress",
+                "percent": 100,
+                "status": "完成",
+                "a_collected": insA,
+                "b_collected": insB,
+                "a_total": self.est_A,
+                "b_total": self.est_B,
+                "stage": "sha",
+                "stage_percent": 100,
+            })
         return duplicates
 
     def estimate_count_stream(self, sources):
@@ -418,257 +591,7 @@ class Deduplicator:
         return {"A": a, "B": b, "total": a + b}
 
     def scan_mixed_large(self, sources):
-        if sqlite3 is None:
-            return self.scan_mixed(sources)
-        db_path = os.path.join(tempfile.gettempdir(), f"dedup_{uuid.uuid4().hex}.db")
-        try:
-            conn = sqlite3.connect(db_path)
-        except Exception:
-            return self.scan_mixed(sources)
-        try:
-            conn.execute("CREATE TABLE files(path TEXT, size INTEGER, mtime REAL, folder TEXT)")
-            conn.execute("CREATE INDEX idx_size ON files(size)")
-            batch = []
-            inserted = 0
-            insA = 0
-            insB = 0
-            last_push = time.time()
-            for src in sources:
-                while self.pause_event.is_set():
-                    if self.cancel_event.is_set():
-                        conn.commit()
-                        return []
-                    time.sleep(0.1)
-                p = src.get("path")
-                folder = src.get("folder", "A")
-                is_file = src.get("is_file", False)
-                if not p:
-                    continue
-                if is_file:
-                    try:
-                        st = os.stat(p)
-                        batch.append((p, st.st_size, st.st_mtime, folder))
-                        if folder == "A":
-                            insA += 1
-                        else:
-                            insB += 1
-                    except Exception:
-                        pass
-                else:
-                    if not self._probe_access(p, timeout=10):
-                        self.progress_cb({"type": "progress", "percent": 1, "status": f"路径不可访问或响应超时，已跳过: {p}", "a_collected": insA, "b_collected": insB, "a_total": self.est_A, "b_total": self.est_B, "stage": "scan", "stage_percent": int((insA + insB) * 100 / max(1, self.total_estimate))})
-                        continue
-                    for root, _, names in os.walk(p):
-                        if self.cancel_event.is_set():
-                            conn.commit()
-                            return []
-                        for n in names:
-                            fp = os.path.join(root, n)
-                            try:
-                                st = os.stat(fp)
-                                batch.append((fp, st.st_size, st.st_mtime, folder))
-                                if folder == "A":
-                                    insA += 1
-                                else:
-                                    insB += 1
-                            except Exception:
-                                pass
-                            if len(batch) >= 2000:
-                                conn.executemany("INSERT INTO files(path,size,mtime,folder) VALUES(?,?,?,?)", batch)
-                                conn.commit()
-                                inserted += len(batch)
-                                batch.clear()
-                now = time.time()
-                if (insA + insB) <= 25 or (insA + insB) % 1000 == 0 or (now - last_push) >= 1.0:
-                    last_push = now
-                    total_cur = max(1, self.total_estimate)
-                    pct = min(50, int((insA + insB) * 50 / total_cur))
-                    self.progress_cb({"type": "progress", "percent": pct, "status": f"统计中: {p}", "a_collected": insA, "b_collected": insB, "a_total": self.est_A, "b_total": self.est_B, "stage": "scan", "stage_percent": min(100, int((insA + insB) * 100 / total_cur))})
-            if batch:
-                conn.executemany("INSERT INTO files(path,size,mtime,folder) VALUES(?,?,?,?)", batch)
-                conn.commit()
-                inserted += len(batch)
-                batch.clear()
-            total_cur = max(1, self.total_estimate)
-            pct = min(50, int((insA + insB) * 50 / total_cur))
-            self.progress_cb({"type": "progress", "percent": pct, "status": "统计中", "a_collected": insA, "b_collected": insB, "a_total": self.est_A, "b_total": self.est_B, "stage": "scan", "stage_percent": min(100, int((insA + insB) * 100 / total_cur))})
-            prep_running = True
-            def _prep_heartbeat():
-                while prep_running and not self.cancel_event.is_set():
-                    try:
-                        time.sleep(2.0)
-                        self.progress_cb({"type": "progress", "percent": pct, "status": "准备MD5 心跳", "stage": "scan", "stage_percent": min(100, int((insA + insB) * 100 / total_cur))})
-                    except Exception:
-                        pass
-            prep_t = threading.Thread(target=_prep_heartbeat, daemon=True)
-            try:
-                prep_t.start()
-            except Exception:
-                pass
-            if self.cancel_event.is_set():
-                self._progress(pct, "已取消")
-                return []
-            sizes = []
-            for row in conn.execute("SELECT size FROM files GROUP BY size HAVING COUNT(*)>1"):
-                sizes.append(row[0])
-            cur = conn.execute("SELECT SUM(cnt) FROM (SELECT COUNT(*) AS cnt FROM files GROUP BY size HAVING COUNT(*)>1)")
-            row = cur.fetchone()
-            total_candidates = int(row[0] or 0)
-            try:
-                prep_running = False
-                prep_t.join(timeout=0.1)
-            except Exception:
-                pass
-            processed = 0
-            md5_bytes_total = 0
-            md5_bytes_done = 0
-            md5_last_push_bytes = 0
-            md5_last_push_ts = time.time()
-            sha_total_global = 0
-            sha_done_global = 0
-            duplicates = []
-            for s in sizes:
-                if self.cancel_event.is_set():
-                    self._progress(50, "已取消")
-                    return duplicates
-                group = []
-                for row in conn.execute("SELECT path,size,mtime,folder FROM files WHERE size=?", (s,)):
-                    group.append({"path": row[0], "size": row[1], "mtime": row[2], "folder": row[3]})
-                md5_map = {}
-                gb = sum(fi["size"] for fi in group)
-                md5_bytes_total += gb
-                def _md5_job(fi):
-                    return self._hash_file(fi["path"], algo="md5"), fi
-                with ThreadPoolExecutor(max_workers=self.hash_workers) as ex:
-                    hb_running = True
-                    def _md5_heartbeat():
-                        last_ts = time.time()
-                        last_bytes = md5_bytes_done
-                        while hb_running and not self.cancel_event.is_set():
-                            try:
-                                time.sleep(2.0)
-                                now = time.time()
-                                if (now - md5_last_push_ts) < 1.5:
-                                    continue
-                                speed = (md5_bytes_done - last_bytes) / max(1e-6, now - last_ts)
-                                last_ts = now
-                                last_bytes = md5_bytes_done
-                                self.progress_cb({"type": "progress", "percent": 50 + int(processed * 25 / max(1, total_candidates)), "status": "MD5 心跳", "stage": "md5", "stage_percent": min(100, int(processed * 100 / max(1, total_candidates))), "stage_done": processed, "stage_total": total_candidates, "bytes_done": md5_bytes_done, "bytes_total": md5_bytes_total, "speed_mbps": speed / (1024 * 1024)})
-                            except Exception:
-                                pass
-                    hb_t = threading.Thread(target=_md5_heartbeat, daemon=True)
-                    try:
-                        hb_t.start()
-                    except Exception:
-                        pass
-                    if self.cancel_event.is_set():
-                        break
-                    futs = [ex.submit(_md5_job, fi) for fi in group]
-                    for fut in as_completed(futs):
-                        if self.cancel_event.is_set():
-                            break
-                        try:
-                            h, fi = fut.result()
-                        except Exception:
-                            h = None
-                        if h is None:
-                            continue
-                        md5_map.setdefault(h, []).append(fi)
-                        processed += 1
-                        md5_bytes_done += fi["size"]
-                        now = time.time()
-                        if total_candidates > 0 and (processed % 50 == 0 or (now - md5_last_push_ts) >= 1.0):
-                            md5_last_push_ts = now
-                            speed = (md5_bytes_done - md5_last_push_bytes) / max(1e-6, now - md5_last_push_ts)
-                            md5_last_push_bytes = md5_bytes_done
-                            self.progress_cb({"type": "progress", "percent": 50 + int(processed * 25 / total_candidates), "status": f"MD5 {fi['path']}", "stage": "md5", "stage_percent": min(100, int(processed * 100 / max(1, total_candidates))), "stage_done": processed, "stage_total": total_candidates, "bytes_done": md5_bytes_done, "bytes_total": md5_bytes_total, "speed_mbps": speed / (1024 * 1024)})
-                    try:
-                        hb_running = False
-                        hb_t.join(timeout=0.1)
-                    except Exception:
-                        pass
-                for md5, candidates in md5_map.items():
-                    if len(candidates) < 2:
-                        continue
-                    sha_map = {}
-                    sha_total = len(candidates)
-                    sha_done = 0
-                    sha_bytes_total = sum(fi["size"] for fi in candidates)
-                    sha_bytes_done = 0
-                    sha_last_push_ts = time.time()
-                    sha_last_push_bytes = 0
-                    sha_total_global += sha_total
-                    def _sha_job(fi):
-                        return self._hash_file(fi["path"], algo="sha256"), fi
-                    with ThreadPoolExecutor(max_workers=self.hash_workers) as ex:
-                        hb_running = True
-                        def _sha_heartbeat():
-                            last_ts = time.time()
-                            last_bytes = sha_bytes_done
-                            while hb_running and not self.cancel_event.is_set():
-                                try:
-                                    time.sleep(2.0)
-                                    now = time.time()
-                                    if (now - sha_last_push_ts) < 1.5:
-                                        continue
-                                    speed = (sha_bytes_done - last_bytes) / max(1e-6, now - last_ts)
-                                    last_ts = now
-                                    last_bytes = sha_bytes_done
-                                    self.progress_cb({"type": "progress", "percent": 75 + int(sha_done_global * 25 / max(1, sha_total_global)), "status": "SHA 心跳", "stage": "sha", "stage_percent": min(100, int(sha_done * 100 / max(1, sha_total))), "stage_done": sha_done, "stage_total": sha_total, "bytes_done": sha_bytes_done, "bytes_total": sha_bytes_total, "speed_mbps": speed / (1024 * 1024)})
-                                except Exception:
-                                    pass
-                        hb_t = threading.Thread(target=_sha_heartbeat, daemon=True)
-                        try:
-                            hb_t.start()
-                        except Exception:
-                            pass
-                        if self.cancel_event.is_set():
-                            break
-                        futs2 = [ex.submit(_sha_job, fi) for fi in candidates]
-                        for fut in as_completed(futs2):
-                            if self.cancel_event.is_set():
-                                break
-                            try:
-                                sh, fi = fut.result()
-                            except Exception:
-                                sh = None
-                            if sh is None:
-                                continue
-                            sha_map.setdefault(sh, []).append(fi)
-                            sha_done += 1
-                            sha_done_global += 1
-                            sha_bytes_done += fi["size"]
-                            now = time.time()
-                            if total_candidates > 0 and (sha_done % 50 == 0 or (now - sha_last_push_ts) >= 1.0):
-                                speed = (sha_bytes_done - sha_last_push_bytes) / max(1e-6, now - sha_last_push_ts)
-                                sha_last_push_ts = now
-                                sha_last_push_bytes = sha_bytes_done
-                                self.progress_cb({"type": "progress", "percent": 75 + int(sha_done_global * 25 / max(1, sha_total_global)), "status": f"SHA256 {fi['path']}", "stage": "sha", "stage_percent": min(100, int(sha_done * 100 / max(1, sha_total))), "stage_done": sha_done, "stage_total": sha_total, "bytes_done": sha_bytes_done, "bytes_total": sha_bytes_total, "speed_mbps": speed / (1024 * 1024)})
-                        try:
-                            hb_running = False
-                            hb_t.join(timeout=0.1)
-                        except Exception:
-                            pass
-                    for sh, finals in sha_map.items():
-                        if len(finals) > 1:
-                            grp = {"files": finals, "md5": md5, "sha256": sh}
-                            duplicates.append(grp)
-                            try:
-                                self.progress_cb({"type": "dup_group", "group": grp})
-                            except Exception:
-                                pass
-            self._progress(100, "完成")
-            return duplicates
-        finally:
-            try:
-                conn.close()
-            except Exception:
-                pass
-            try:
-                if os.path.exists(db_path):
-                    os.remove(db_path)
-            except Exception:
-                pass
+        return self.scan_mixed(sources)
 
     def recommend_keep(self, group, strategy: RecommendStrategy, preferred_folder="B"):
         fs = list(group["files"]) if isinstance(group, dict) else list(group)
@@ -874,6 +797,23 @@ class Deduplicator:
             row = cur.fetchone()
             total_candidates = int(row[0] or 0)
             try:
+                total_files = max(1, self.collected_A + self.collected_B)
+                self.progress_cb({
+                    "type": "progress",
+                    "percent": 50,
+                    "status": f"按大小分组完成，候选文件 {total_candidates}/{total_files}",
+                    "a_collected": self.collected_A,
+                    "b_collected": self.collected_B,
+                    "a_total": self.est_A,
+                    "b_total": self.est_B,
+                    "stage": "size",
+                    "stage_percent": 100,
+                    "stage_done": total_files,
+                    "stage_total": total_files,
+                })
+            except Exception:
+                pass
+            try:
                 prep_running = False
                 prep_t2.join(timeout=0.1)
             except Exception:
@@ -885,7 +825,11 @@ class Deduplicator:
             md5_last_push_bytes = 0
             sha_total_global = 0
             sha_done_global = 0
+            sha_group_total_global = 0
+            sha_group_done_global = 0
             duplicates = []
+            md5_group_total = len(sizes)
+            md5_group_done = 0
             for s in sizes:
                 if self.cancel_event.is_set():
                     self._progress(50, "已取消")
@@ -920,8 +864,6 @@ class Deduplicator:
                                     "status": "MD5 心跳",
                                     "stage": "md5",
                                     "stage_percent": int(processed * 100 / max(1, total_candidates)),
-                                    "stage_done": processed,
-                                    "stage_total": total_candidates,
                                     "bytes_done": md5_bytes_done,
                                     "bytes_total": md5_bytes_total,
                                     "speed_mbps": speed / (1024 * 1024)
@@ -959,8 +901,6 @@ class Deduplicator:
                                 "status": f"MD5 {fi['path']}",
                                 "stage": "md5",
                                 "stage_percent": int(processed * 100 / max(1, total_candidates)),
-                                "stage_done": processed,
-                                "stage_total": total_candidates,
                                 "bytes_done": md5_bytes_done,
                                 "bytes_total": md5_bytes_total,
                                 "speed_mbps": speed / (1024 * 1024)
@@ -970,9 +910,30 @@ class Deduplicator:
                         hb_t.join(timeout=0.1)
                     except Exception:
                         pass
+                md5_group_done += 1
+                try:
+                    speed = 0.0
+                    if md5_last_push_ts > 0:
+                        speed = (md5_bytes_done - md5_last_push_bytes) / max(1e-6, time.time() - md5_last_push_ts)
+                    self.progress_cb({
+                        "type": "progress",
+                        "percent": 50 + int(md5_group_done * 25 / max(1, md5_group_total)),
+                        "status": "MD5 分析中...",
+                        "stage": "md5",
+                        "stage_percent": int(md5_group_done * 100 / max(1, md5_group_total)),
+                        "stage_done": md5_group_done,
+                        "stage_total": md5_group_total,
+                        "bytes_done": md5_bytes_done,
+                        "bytes_total": md5_bytes_total,
+                        "speed_mbps": speed / (1024 * 1024),
+                    })
+                except Exception:
+                    pass
+
                 for md5, candidates in md5_map.items():
                     if len(candidates) < 2:
                         continue
+                    sha_group_total_global += 1
                     sha_map = {}
                     sha_total = len(candidates)
                     sha_done = 0
@@ -1003,8 +964,6 @@ class Deduplicator:
                                         "status": "SHA 心跳",
                                         "stage": "sha",
                                         "stage_percent": int(sha_done * 100 / max(1, sha_total)),
-                                        "stage_done": sha_done,
-                                        "stage_total": sha_total,
                                         "bytes_done": sha_bytes_done,
                                         "bytes_total": sha_bytes_total,
                                         "speed_mbps": speed / (1024 * 1024)
@@ -1043,8 +1002,6 @@ class Deduplicator:
                                     "status": f"SHA256 {fi['path']}",
                                     "stage": "sha",
                                     "stage_percent": int(sha_done * 100 / max(1, sha_total)),
-                                    "stage_done": sha_done,
-                                    "stage_total": sha_total,
                                     "bytes_done": sha_bytes_done,
                                     "bytes_total": sha_bytes_total,
                                     "speed_mbps": speed / (1024 * 1024)
@@ -1062,7 +1019,31 @@ class Deduplicator:
                                 self.progress_cb({"type": "dup_group", "group": grp})
                             except Exception:
                                 pass
-            self._progress(100, "完成")
+                    sha_group_done_global += 1
+                    try:
+                        self.progress_cb({
+                            "type": "progress",
+                            "percent": 75 + int(sha_group_done_global * 25 / max(1, sha_group_total_global)),
+                            "status": "SHA256 分析中...",
+                            "stage": "sha",
+                            "stage_percent": int(sha_group_done_global * 100 / max(1, sha_group_total_global)),
+                            "stage_done": sha_group_done_global,
+                            "stage_total": max(1, sha_group_total_global),
+                        })
+                    except Exception:
+                        pass
+            try:
+                self.progress_cb({
+                    "type": "progress",
+                    "percent": 100,
+                    "status": "完成",
+                    "stage": "sha",
+                    "stage_percent": 100,
+                    "stage_done": sha_group_done_global,
+                    "stage_total": max(1, sha_group_total_global),
+                })
+            except Exception:
+                self._progress(100, "完成")
             return duplicates
         finally:
             try:

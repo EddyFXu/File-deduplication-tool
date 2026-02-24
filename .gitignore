@@ -5,7 +5,8 @@ dist/
 *.spec
 .filededup/
 startup_error.log
+_debug_*
 *.exe
 .vscode/
 venv/
-.env
+build_log.txt
